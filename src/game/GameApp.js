@@ -1,353 +1,565 @@
-import { EventBus } from "../core/EventBus.js";
-import { GameStateMachine } from "../core/GameStateMachine.js";
-import { GameLoop } from "../core/GameLoop.js";
-import { PerformanceMonitor } from "../core/PerformanceMonitor.js";
+import ArenaWorld from "./ArenaWorld.js";
+import AIController from "../ai/AIController.js";
+import InputModeRouter from "../input/InputModeRouter.js";
+import InputManager from "../input/InputManager.js";
+import EventBus from "../core/EventBus.js";
 
-import { ArenaWorld } from "./ArenaWorld.js";
-import { InputManager } from "../input/InputManager.js";
-import { InputModeRouter } from "../input/InputModeRouter.js";
-
-export class GameApp {
-  constructor({ canvas, document, window }) {
-    this.canvas = canvas;
-    this.document = document;
-    this.window = window;
-
-    this.context = canvas.getContext("2d", {
-      alpha: false
-    });
-
-    if (!this.context) {
-      throw new Error("Canvas 2D rendering is unavailable.");
+export default class GameApp {
+  constructor(canvas) {
+    if (!canvas) {
+      throw new Error("Game canvas is required");
     }
 
-    this.events = new EventBus();
+    this.canvas = canvas;
+    this.ctx = canvas.getContext("2d");
 
-    this.state = new GameStateMachine("boot");
+    if (!this.ctx) {
+      throw new Error("Canvas 2D context unavailable");
+    }
 
-    this.performance = new PerformanceMonitor();
-
-    this.world = new ArenaWorld({
-      canvas,
-      context: this.context,
-      events: this.events
-    });
-
-    this.input = new InputManager({
-      canvas,
-      document,
-      window
-    });
-
-    this.modeRouter = new InputModeRouter({
-      manualProvider: this.input
-    });
-
-    this.loop = new GameLoop({
-      update: delta => this.update(delta),
-      render: interpolation => this.render(interpolation)
-    });
-
-    this.initialized = false;
-    this.started = false;
+    this.running = false;
+    this.paused = false;
     this.destroyed = false;
 
-    this.bindInterface();
+    this.lastTime = 0;
+    this.deltaTime = 0;
+    this.elapsedTime = 0;
+    this.frameCount = 0;
+    this.fps = 0;
+    this.fpsTimer = 0;
+
+    this.controlMode = "manual";
+    this.difficulty = "pro";
+
+    this.eventBus = new EventBus();
+
+    this.world = new ArenaWorld(canvas);
+
+    this.inputManager = new InputManager();
+
+    this.modeRouter = new InputModeRouter(
+      this.inputManager
+    );
+
+    this.aiController = new AIController({
+      difficulty: this.difficulty
+    });
+
+    this.aiController.setWorld(this.world);
+
+    this.modeRouter.setAutoProvider(
+      this.aiController
+    );
+
+    this.aiController.setEnabled(false);
+
+    this.boundLoop = this.loop.bind(this);
+    this.boundResize = this.resize.bind(this);
+
+    this.resize();
+    this.bindEvents();
   }
+
+  // =====================================
+  // INITIALIZATION
+  // =====================================
 
   initialize() {
-    if (this.initialized) {
+    if (this.destroyed) {
+      throw new Error("GameApp has been destroyed");
+    }
+
+    this.eventBus.emit("game:initialized");
+
+    return this;
+  }
+
+  bindEvents() {
+    window.addEventListener(
+      "resize",
+      this.boundResize
+    );
+
+    window.addEventListener(
+      "blur",
+      () => {
+        if (this.running) {
+          this.eventBus.emit("game:windowBlur");
+        }
+      }
+    );
+  }
+
+  // =====================================
+  // CANVAS
+  // =====================================
+
+  resize() {
+    if (!this.canvas || this.destroyed) {
       return;
     }
 
-    this.world.initialize();
-    this.input.initialize();
+    const width = window.innerWidth;
+    const height = window.innerHeight;
 
-    this.state.transition("menu");
+    this.canvas.width = width;
+    this.canvas.height = height;
 
-    this.initialized = true;
+    this.canvas.style.width = `${width}px`;
+    this.canvas.style.height = `${height}px`;
 
-    this.updateHUD();
-    this.render(0);
+    this.eventBus.emit("game:resized", {
+      width,
+      height
+    });
   }
 
-  bindInterface() {
-    this.onClick("startGameBtn", () => {
-      this.start();
-    });
-
-    this.onClick("resumeGameBtn", () => {
-      this.resume();
-    });
-
-    this.onClick("pauseGameBtn", () => {
-      this.pause();
-    });
-
-    this.onClick("restartGameBtn", () => {
-      this.restart();
-    });
-
-    this.onClick("manualModeBtn", () => {
-      this.setMode("manual");
-    });
-
-    this.onClick("autoModeBtn", () => {
-      this.setMode("auto");
-    });
-
-    const difficulty = this.document.getElementById(
-      "difficultySelect"
+  clearCanvas() {
+    this.ctx.clearRect(
+      0,
+      0,
+      this.canvas.width,
+      this.canvas.height
     );
-
-    difficulty.addEventListener("change", () => {
-      this.world.setDifficulty(difficulty.value);
-      this.updateHUD();
-    });
-
-    this.events.on("score-changed", () => this.updateHUD());
-    this.events.on("health-changed", () => this.updateHUD());
-    this.events.on("wave-changed", () => this.updateHUD());
-    this.events.on("elimination", () => this.updateHUD());
   }
 
-  onClick(id, callback) {
-    const element = this.document.getElementById(id);
-
-    element.addEventListener("click", callback);
-  }
+  // =====================================
+  // GAME LOOP
+  // =====================================
 
   start() {
-    if (!this.initialized || this.destroyed) {
-      return;
+    if (this.destroyed || this.running) {
+      return false;
     }
 
-    if (this.state.current === "game-over") {
-      this.world.reset();
-      this.state.transition("playing");
-    } else if (this.state.current === "menu") {
-      this.world.reset();
-      this.state.transition("playing");
-    } else if (this.state.current === "paused") {
-      this.resume();
-      return;
-    }
+    this.running = true;
+    this.paused = false;
+    this.lastTime = performance.now();
 
-    this.started = true;
+    this.eventBus.emit("game:started");
 
-    this.hide("gameOverlay");
-    this.hide("pauseOverlay");
+    requestAnimationFrame(this.boundLoop);
 
-    this.loop.start();
-
-    this.updateHUD();
+    return true;
   }
 
-  pause() {
-    if (this.state.current !== "playing") {
-      return;
+  stop() {
+    if (!this.running) {
+      return false;
     }
 
-    this.state.transition("paused");
+    this.running = false;
 
-    this.loop.stop();
+    this.eventBus.emit("game:stopped");
 
-    this.show("pauseOverlay");
-
-    this.updateHUD();
-    this.render(0);
+    return true;
   }
 
-  resume() {
-    if (this.state.current !== "paused") {
+  loop(timestamp) {
+    if (!this.running || this.destroyed) {
       return;
     }
 
-    this.state.transition("playing");
+    let delta = (timestamp - this.lastTime) / 1000;
 
-    this.hide("pauseOverlay");
+    this.lastTime = timestamp;
 
-    this.loop.start();
+    delta = Math.min(delta, 0.05);
 
-    this.updateHUD();
-  }
+    this.deltaTime = delta;
 
-  restart() {
-    if (!this.initialized) {
-      return;
+    if (!this.paused) {
+      this.update(delta);
+      this.render();
     }
 
-    this.loop.stop();
+    this.updateFPS(delta);
 
-    this.world.reset();
-
-    if (this.state.current !== "playing") {
-      this.state.transition("playing");
-    }
-
-    this.started = true;
-
-    this.hide("gameOverlay");
-    this.hide("pauseOverlay");
-
-    this.loop.start();
-
-    this.updateHUD();
-    this.render(0);
-  }
-
-  setMode(mode) {
-    if (mode !== "manual" && mode !== "auto") {
-      return;
-    }
-
-    this.modeRouter.setMode(mode);
-    this.world.setMode(mode);
-
-    const manualButton = this.document.getElementById(
-      "manualModeBtn"
-    );
-
-    const autoButton = this.document.getElementById(
-      "autoModeBtn"
-    );
-
-    manualButton.classList.toggle(
-      "active",
-      mode === "manual"
-    );
-
-    autoButton.classList.toggle(
-      "active",
-      mode === "auto"
-    );
-
-    this.document.getElementById("modeDescription").textContent =
-      mode === "manual"
-        ? "Manual control enabled. You control the player."
-        : "AI Autopilot enabled. The controller manages the player.";
-
-    this.updateHUD();
+    requestAnimationFrame(this.boundLoop);
   }
 
   update(delta) {
-    if (this.state.current !== "playing") {
+    this.elapsedTime += delta;
+
+    this.frameCount++;
+
+    this.updateInput(delta);
+
+    this.updateWorld(delta);
+
+    this.updateAI(delta);
+
+    this.updateGameEvents(delta);
+  }
+
+  // =====================================
+  // INPUT
+  // =====================================
+
+  updateInput(delta) {
+    if (!this.inputManager) {
       return;
     }
 
-    const commands = this.modeRouter.getCommands(
+    this.inputManager.update?.(delta);
+  }
+
+  getInputCommands(delta) {
+    const snapshot = this.getWorldSnapshot();
+
+    return this.modeRouter.getCommands(
       delta,
-      this.world.getSnapshot()
+      snapshot
+    );
+  }
+
+  // =====================================
+  // WORLD
+  // =====================================
+
+  getWorldSnapshot() {
+    if (typeof this.world.getSnapshot === "function") {
+      return this.world.getSnapshot();
+    }
+
+    return {
+      player: this.world.player || null,
+      enemies: this.world.enemies || []
+    };
+  }
+
+  updateWorld(delta) {
+    const commands = this.getInputCommands(delta);
+
+    if (commands) {
+      this.applyCommands(commands);
+    }
+
+    if (typeof this.world.update === "function") {
+      this.world.update(delta);
+    }
+  }
+
+  applyCommands(commands) {
+    if (typeof this.world.handleCommands === "function") {
+      this.world.handleCommands(commands);
+      return;
+    }
+
+    if (typeof this.world.applyCommands === "function") {
+      this.world.applyCommands(commands);
+    }
+  }
+
+  // =====================================
+  // AI
+  // =====================================
+
+  updateAI(delta) {
+    if (!this.aiController) {
+      return;
+    }
+
+    if (this.controlMode !== "auto") {
+      return;
+    }
+
+    this.aiController.update?.(
+      delta,
+      this.getWorldSnapshot()
+    );
+  }
+
+  setControlMode(mode) {
+    if (mode !== "manual" && mode !== "auto") {
+      return false;
+    }
+
+    const changed = this.modeRouter.setMode(mode);
+
+    if (!changed) {
+      return false;
+    }
+
+    this.controlMode = mode;
+
+    this.aiController.setEnabled(
+      mode === "auto"
     );
 
-    this.world.update(delta, commands);
+    this.eventBus.emit(
+      "control:modeChanged",
+      {
+        mode,
+        difficulty: this.difficulty
+      }
+    );
 
-    this.performance.update(delta);
-
-    if (this.world.isGameOver()) {
-      this.handleGameOver();
-    }
-
-    this.updateHUD();
+    return true;
   }
 
-  render(interpolation) {
-    this.world.render(interpolation);
-
-    const fps = Math.round(this.performance.fps);
-
-    this.document.getElementById("fpsValue").textContent =
-      String(fps);
+  getControlMode() {
+    return this.controlMode;
   }
 
-  handleGameOver() {
-    if (this.state.current !== "playing") {
-      return;
+  setAIDifficulty(difficulty) {
+    const valid = [
+      "easy",
+      "pro",
+      "godlike"
+    ];
+
+    if (!valid.includes(difficulty)) {
+      return false;
     }
 
-    this.state.transition("game-over");
+    this.aiController.setDifficulty(difficulty);
 
-    this.loop.stop();
+    this.difficulty = difficulty;
 
-    const overlay = this.document.getElementById("gameOverlay");
+    this.eventBus.emit(
+      "ai:difficultyChanged",
+      {
+        difficulty
+      }
+    );
 
-    overlay.innerHTML = `
-      <div class="overlay-content">
-        <div class="overlay-kicker">SESSION COMPLETE</div>
-        <h2>GAME OVER</h2>
-        <p>Your arena session has ended.</p>
-        <button id="startGameBtn" class="primary-button" type="button">
-          PLAY AGAIN
-        </button>
-      </div>
-    `;
+    return true;
+  }
 
-    overlay.classList.remove("hidden");
+  getAIDifficulty() {
+    return this.difficulty;
+  }
 
-    this.onClick("startGameBtn", () => {
-      this.restart();
+  enableAI() {
+    return this.setControlMode("auto");
+  }
+
+  disableAI() {
+    return this.setControlMode("manual");
+  }
+
+  // =====================================
+  // GAME EVENTS
+  // =====================================
+
+  updateGameEvents(delta) {
+    this.eventBus.emit("game:update", {
+      delta,
+      elapsedTime: this.elapsedTime,
+      frame: this.frameCount
     });
   }
 
-  updateHUD() {
-    const stats = this.world.getStats();
-
-    this.setText("healthValue", Math.ceil(stats.health));
-    this.setText("scoreValue", stats.score);
-    this.setText("eliminationValue", stats.eliminations);
-    this.setText("waveValue", stats.wave);
-
-    this.setText(
-      "modeValue",
-      this.modeRouter.mode.toUpperCase()
-    );
-
-    this.setText(
-      "gameStatus",
-      this.state.current.toUpperCase()
-    );
-
-    this.setText(
-      "aiStatus",
-      this.modeRouter.mode === "auto" ? "ACTIVE" : "INACTIVE"
-    );
-
-    const healthBar = this.document.getElementById("healthBar");
-
-    healthBar.style.width = `${Math.max(
-      0,
-      Math.min(100, stats.health)
-    )}%`;
+  on(event, callback) {
+    return this.eventBus.on(event, callback);
   }
 
-  setText(id, value) {
-    const element = this.document.getElementById(id);
+  emit(event, data = {}) {
+    this.eventBus.emit(event, data);
+  }
 
-    if (element) {
-      element.textContent = String(value);
+  // =====================================
+  // PAUSE AND RESUME
+  // =====================================
+
+  pause() {
+    if (this.paused || !this.running) {
+      return false;
+    }
+
+    this.paused = true;
+
+    this.eventBus.emit("game:paused");
+
+    return true;
+  }
+
+  resume() {
+    if (!this.paused || !this.running) {
+      return false;
+    }
+
+    this.paused = false;
+
+    this.lastTime = performance.now();
+
+    this.eventBus.emit("game:resumed");
+
+    return true;
+  }
+
+  togglePause() {
+    if (this.paused) {
+      return this.resume();
+    }
+
+    return this.pause();
+  }
+
+  isPaused() {
+    return this.paused;
+  }
+
+  // =====================================
+  // RESTART
+  // =====================================
+
+  restart() {
+    if (this.destroyed) {
+      return false;
+    }
+
+    this.paused = false;
+
+    if (typeof this.world.restart === "function") {
+      this.world.restart();
+    }
+
+    this.elapsedTime = 0;
+    this.frameCount = 0;
+
+    this.lastTime = performance.now();
+
+    this.eventBus.emit("game:restarted");
+
+    return true;
+  }
+
+  // =====================================
+  // RENDERING
+  // =====================================
+
+  render() {
+    this.clearCanvas();
+
+    this.renderWorld();
+
+    this.renderDebugInfo();
+  }
+
+  renderWorld() {
+    if (typeof this.world.render === "function") {
+      this.world.render(this.ctx);
+    }
+
+    if (typeof this.world.draw === "function") {
+      this.world.draw(this.ctx);
     }
   }
 
-  show(id) {
-    this.document.getElementById(id).classList.remove("hidden");
+  renderDebugInfo() {
+    if (!this.debugEnabled) {
+      return;
+    }
+
+    this.ctx.save();
+
+    this.ctx.fillStyle = "#ffffff";
+
+    this.ctx.font = "12px monospace";
+
+    this.ctx.fillText(
+      `FPS: ${this.fps}`,
+      12,
+      20
+    );
+
+    this.ctx.fillText(
+      `Mode: ${this.controlMode}`,
+      12,
+      38
+    );
+
+    this.ctx.fillText(
+      `AI: ${this.difficulty}`,
+      12,
+      56
+    );
+
+    this.ctx.restore();
   }
 
-  hide(id) {
-    this.document.getElementById(id).classList.add("hidden");
+  // =====================================
+  // PERFORMANCE
+  // =====================================
+
+  updateFPS(delta) {
+    this.fpsTimer += delta;
+
+    if (this.fpsTimer >= 1) {
+      this.fps = Math.round(
+        this.frameCount / Math.max(this.elapsedTime, 1)
+      );
+
+      this.fpsTimer = 0;
+
+      this.eventBus.emit("game:fps", {
+        fps: this.fps
+      });
+    }
   }
+
+  getFPS() {
+    return this.fps;
+  }
+
+  getElapsedTime() {
+    return this.elapsedTime;
+  }
+
+  // =====================================
+  // DEBUG
+  // =====================================
+
+  enableDebug() {
+    this.debugEnabled = true;
+  }
+
+  disableDebug() {
+    this.debugEnabled = false;
+  }
+
+  toggleDebug() {
+    this.debugEnabled = !this.debugEnabled;
+
+    return this.debugEnabled;
+  }
+
+  getDebugInfo() {
+    return {
+      running: this.running,
+      paused: this.paused,
+      fps: this.fps,
+      frameCount: this.frameCount,
+      elapsedTime: this.elapsedTime,
+      controlMode: this.controlMode,
+      difficulty: this.difficulty
+    };
+  }
+
+  // =====================================
+  // CLEANUP
+  // =====================================
 
   destroy() {
     if (this.destroyed) {
       return;
     }
 
-    this.loop.stop();
-    this.input.destroy();
-    this.world.destroy();
+    this.stop();
+
+    window.removeEventListener(
+      "resize",
+      this.boundResize
+    );
+
+    this.inputManager.destroy?.();
+
+    this.world.destroy?.();
 
     this.destroyed = true;
-    this.initialized = false;
+
+    this.eventBus.emit("game:destroyed");
   }
 }
-
-import AIController from "../ai/AIController.js";
