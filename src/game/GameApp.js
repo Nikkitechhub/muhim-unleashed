@@ -349,3 +349,5 @@ export class GameApp {
     this.initialized = false;
   }
 }
+
+import AIController from "../ai/AIController.js";
